@@ -45,4 +45,37 @@ const g = new Request("https://x.test/gtad/towns/bbbbbbbb.json"); assert.equal((
 // the light limit: 120 a minute from one address, the address itself never kept
 let last; for (let i = 0; i < 121; i++) last = await call("GET", "", null, { ...T, "CF-Connecting-IP": "10.9.9.9" }); assert.equal(last.status, 429);
 assert.ok(![...store.values()].some(v => v.includes("10.9.9.9")));
+
+// Discord webhook notifications: new town, player join, silent heartbeats, safe mentions, and error resilience
+const sent = [];
+const hookEnv = {
+  ...env,
+  GTAD_DISCORD_WEBHOOK: "https://discord.com/api/webhooks/123456/fake-token",
+  DISCORD_FETCH: async (u, init) => { sent.push({ u, body: JSON.parse(init.body) }); return new Response(null, { status: 204 }); },
+};
+async function callHook(body, customEnv = hookEnv) {
+  const r = new Request("https://x.test/gtad/towns", { method: "POST", headers: { "CF-Connecting-IP": "10.1.0." + (++ip % 200), ...T }, body: JSON.stringify(body) });
+  Object.defineProperty(r, "cf", { value: { region: "California", country: "US" } });
+  return onRequest({ request: r, env: customEnv, next });
+}
+const t2 = { town: "cccccccc", host: "Lewis", players: 1, max: 12, build: "0.12.5 (226d3ab05)", protocol: 12, code: "ABC123" };
+assert.equal((await callHook(t2)).status, 204);
+assert.equal(sent.length, 1, "notifies when town opens");
+assert.match(sent[0].body.content, /Lewis just opened a town.*1 player online.*ABC123/);
+assert.deepEqual(sent[0].body.allowed_mentions, { parse: [] });
+assert.equal((await callHook(t2)).status, 204);
+assert.equal(sent.length, 1, "silent on same-count heartbeat");
+assert.equal((await callHook({ ...t2, players: 2 })).status, 204);
+assert.equal(sent.length, 2, "notifies when someone joins");
+assert.match(sent[1].body.content, /Someone joined Lewis's town! 2 of 12 players online now\./);
+assert.equal((await callHook({ ...t2, players: 1 })).status, 204);
+assert.equal(sent.length, 2, "silent when someone leaves");
+// stale town reopening notifies again
+store.set("towns/cccccccc.json", JSON.stringify({ ...t2, seen: Date.now() - 65000 }));
+assert.equal((await callHook({ ...t2, players: 1 })).status, 204);
+assert.equal(sent.length, 3, "notifies when stale town reopens");
+// Discord outage never breaks town heartbeat
+const brokenEnv = { ...hookEnv, DISCORD_FETCH: async () => { throw new Error("discord down"); } };
+assert.equal((await callHook({ ...t2, players: 3 }, brokenEnv)).status, 204, "204 even if Discord fails");
+
 console.log("TOWNS ok");

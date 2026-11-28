@@ -21,14 +21,14 @@ const LOCKED = k => k.startsWith("builds/") || k === "manifest.json" || k === "m
 const FROM_BUCKET = k => k.startsWith("builds/") || k === "manifest.json" || k === "manifest.json.sig" || k === "gtad.json";
 const FIELDS = { v: "number", version: "string", platform: "string", hardware: "string", level: "string", minutes: "number", areas: "object" };
 
-export async function onRequest({ request, env, next }) {
+export async function onRequest({ request, env, next, waitUntil }) {
   const url = new URL(request.url); const path = url.pathname;
   if (path === PREFIX) return Response.redirect(url.origin + PREFIX + "/" + url.search, 301);
   let key = path.slice(PREFIX.length + 1); if (key === "" || key.endsWith("/")) key += "index.html";
   if (key === "index.html" && url.searchParams.has("k") && (request.method === "GET" || request.method === "HEAD")) return linkCode(request, env, url);
   if (key === "unlock") return request.method === "POST" ? unlock(request, env) : new Response("Method not allowed", { status: 405, headers: { Allow: "POST" } });
   if (key === "log") return request.method === "POST" ? log(request, env, url) : new Response("Method not allowed", { status: 405, headers: { Allow: "POST" } });
-  if (key === "towns") return towns(request, env, url);
+  if (key === "towns") return towns(request, env, url, waitUntil);
   if (key === "bug") return request.method === "POST" ? bug(request, env) : new Response("Method not allowed", { status: 405, headers: { Allow: "POST" } });
   if (key === "stats") {
     if (request.method !== "POST") return new Response("Method not allowed", { status: 405, headers: { Allow: "POST" } });
@@ -148,7 +148,32 @@ function townFrom(o) {
   if (typeof o.code !== "string" || !/^[A-Z0-9]{6}$/.test(o.code)) return "code";
   return { town: o.town, host, players: o.players, max: o.max, build: o.build, protocol: o.protocol, code: o.code };
 }
-async function towns(request, env, url) {
+function discordMessage(t, prev, now) {
+  const wasLive = prev && typeof prev.seen === "number" && now - prev.seen <= TOWN_LIFE;
+  if (!wasLive) {
+    const p = t.players === 1 ? "1 player" : `${t.players} players`;
+    return `${t.host} just opened a town in South Pas (${p} online, join code \`${t.code}\` or click Open towns).`;
+  }
+  if (typeof prev.players === "number" && t.players > prev.players) {
+    const joined = t.players - prev.players;
+    const who = joined === 1 ? "Someone joined" : `${joined} players joined`;
+    return `${who} ${t.host}'s town! ${t.players} of ${t.max} players online now.`;
+  }
+  return null;
+}
+async function notifyDiscord(env, content) {
+  const hook = typeof env.GTAD_DISCORD_WEBHOOK === "string" ? env.GTAD_DISCORD_WEBHOOK.trim() : "";
+  if (!hook || !/^https:\/\/(canary\.|ptb\.)?discord(app)?\.com\/api\/webhooks\//.test(hook)) return;
+  const doFetch = typeof env.DISCORD_FETCH === "function" ? env.DISCORD_FETCH : fetch;
+  try {
+    await doFetch(hook, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ content, allowed_mentions: { parse: [] } }),
+    });
+  } catch { /* never fail a town heartbeat because Discord is unreachable */ }
+}
+async function towns(request, env, url, waitUntil) {
   if (!["GET", "POST", "DELETE"].includes(request.method)) return new Response("Method not allowed", { status: 405, headers: { Allow: "GET, POST, DELETE" } });
   if (!env.BUCKET || !env.PASSCODE) return bugJson({ ok: false, error: "no towns yet" }, 503);
   const token = request.headers.get("X-Gtad-Token") || url.searchParams.get("t") || "";
@@ -163,8 +188,19 @@ async function towns(request, env, url) {
     const text = await request.text(); if (text.length > TOWN_BODY) return bugJson({ ok: false, error: "too big", most: TOWN_BODY }, 413);
     let o; try { o = JSON.parse(text); } catch { return bugJson({ ok: false, error: "bad request", why: "json" }, 400); }
     const t = townFrom(o); if (typeof t === "string") return bugJson({ ok: false, error: "bad request", why: t }, 400);
-    const cf = request.cf || {}, entry = { ...t, region: String(cf.region || "").slice(0, 80), country: String(cf.country || "").slice(0, 8), seen: Date.now() };
-    await env.BUCKET.put(`towns/${t.town}.json`, JSON.stringify(entry), { httpMetadata: { contentType: "application/json" } });
+    const now = Date.now(), key = `towns/${t.town}.json`;
+    let prev = null;
+    if (env.GTAD_DISCORD_WEBHOOK) {
+      const got = await env.BUCKET.get(key);
+      try { prev = got ? JSON.parse(await got.text()) : null; } catch { prev = null; }
+    }
+    const cf = request.cf || {}, entry = { ...t, region: String(cf.region || "").slice(0, 80), country: String(cf.country || "").slice(0, 8), seen: now };
+    await env.BUCKET.put(key, JSON.stringify(entry), { httpMetadata: { contentType: "application/json" } });
+    const msg = env.GTAD_DISCORD_WEBHOOK ? discordMessage(t, prev, now) : null;
+    if (msg) {
+      const p = notifyDiscord(env, msg);
+      if (typeof waitUntil === "function") waitUntil(p); else await p;
+    }
     return new Response(null, { status: 204, headers: { "Cache-Control": "no-store" } });
   }
   const now = Date.now(), out = [], stale = []; let cursor;
