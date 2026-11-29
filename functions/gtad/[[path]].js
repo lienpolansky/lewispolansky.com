@@ -146,32 +146,73 @@ function townFrom(o) {
   if (typeof o.build !== "string" || o.build.length > 40 || /[^\x20-\x7e]/.test(o.build)) return "build";
   if (!Number.isInteger(o.protocol) || o.protocol < 0 || o.protocol > 1e6) return "protocol";
   if (typeof o.code !== "string" || !/^[A-Z0-9]{6}$/.test(o.code)) return "code";
-  return { town: o.town, host, players: o.players, max: o.max, build: o.build, protocol: o.protocol, code: o.code };
-}
-function discordMessage(t, prev, now) {
-  const wasLive = prev && typeof prev.seen === "number" && now - prev.seen <= TOWN_LIFE;
-  if (!wasLive) {
-    const p = t.players === 1 ? "1 player" : `${t.players} players`;
-    return `${t.host} just opened a town in South Pas (${p} online, join code \`${t.code}\` or click Open towns).`;
+  const out = { town: o.town, host, players: o.players, max: o.max, build: o.build, protocol: o.protocol, code: o.code };
+  if (Array.isArray(o.names)) {
+    const names = [];
+    for (const raw of o.names.slice(0, 12)) {
+      if (typeof raw !== "string") return "names";
+      const n = raw.trim(); if (!n || [...n].length > 16 || /[\u0000-\u001f\u007f]/.test(n)) return "names";
+      names.push(n);
+    }
+    if (names.length) out.names = names;
   }
-  if (typeof prev.players === "number" && t.players > prev.players) {
-    const joined = t.players - prev.players;
-    const who = joined === 1 ? "Someone joined" : `${joined} players joined`;
-    return `${who} ${t.host}'s town! ${t.players} of ${t.max} players online now.`;
-  }
-  return null;
+  return out;
 }
-async function notifyDiscord(env, content) {
+function townVer(build) { return String(build || "").split(" ")[0] || "live"; }
+function townWho(t) {
+  if (Array.isArray(t.names) && t.names.length) return t.names.join(", ");
+  if (t.players <= 1) return t.host;
+  const others = t.players - 1;
+  return `${t.host} + ${others} ${others === 1 ? "other" : "others"}`;
+}
+function townEmbed(t, closed, peak) {
+  if (closed) {
+    return {
+      title: `Everyone left ${t.host}'s town`,
+      url: "https://lewispolansky.com/gtad/",
+      color: 0x4b5563,
+      fields: [
+        { name: "PEAK ONLINE", value: `${peak} / ${t.max}`, inline: true },
+        { name: "VERSION", value: townVer(t.build), inline: true },
+      ],
+      footer: { text: "Everyone left" },
+      timestamp: new Date().toISOString(),
+    };
+  }
+  const title = t.players > 1 ? `${t.host}'s town in South Pas` : `${t.host} opened a town in South Pas`;
+  return {
+    title,
+    url: "https://lewispolansky.com/gtad/",
+    description: "Click Open towns in-game, or enter the code below.",
+    color: t.players > 1 ? 0xe8a848 : 0x24645a,
+    fields: [
+      { name: "ONLINE", value: `${t.players} / ${t.max}`, inline: true },
+      { name: "WHO", value: townWho(t), inline: true },
+      { name: "JOIN CODE", value: `\`${t.code}\``, inline: true },
+    ],
+    footer: { text: `${townVer(t.build)} · Live now` },
+    timestamp: new Date().toISOString(),
+  };
+}
+function discordHook(env) {
   const hook = typeof env.GTAD_DISCORD_WEBHOOK === "string" ? env.GTAD_DISCORD_WEBHOOK.trim() : "";
-  if (!hook || !/^https:\/\/(canary\.|ptb\.)?discord(app)?\.com\/api\/webhooks\//.test(hook)) return;
+  return hook && /^https:\/\/(canary\.|ptb\.)?discord(app)?\.com\/api\/webhooks\//.test(hook) ? hook : "";
+}
+async function sendDiscordCard(env, embed, editId) {
+  const hook = discordHook(env); if (!hook) return null;
   const doFetch = typeof env.DISCORD_FETCH === "function" ? env.DISCORD_FETCH : fetch;
+  const payload = JSON.stringify({ embeds: [embed], allowed_mentions: { parse: [] } });
   try {
-    await doFetch(hook, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ content, allowed_mentions: { parse: [] } }),
-    });
-  } catch { /* never fail a town heartbeat because Discord is unreachable */ }
+    if (editId) {
+      const r = await doFetch(`${hook}/messages/${editId}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: payload });
+      if (r && r.ok) return editId;
+      return null;
+    }
+    const sep = hook.includes("?") ? "&" : "?";
+    const r = await doFetch(`${hook}${sep}wait=true`, { method: "POST", headers: { "Content-Type": "application/json" }, body: payload });
+    if (!r || !r.ok) return null;
+    try { const j = await r.json(); return typeof j?.id === "string" ? j.id : null; } catch { return null; }
+  } catch { return null; }
 }
 async function towns(request, env, url, waitUntil) {
   if (!["GET", "POST", "DELETE"].includes(request.method)) return new Response("Method not allowed", { status: 405, headers: { Allow: "GET, POST, DELETE" } });
@@ -181,26 +222,47 @@ async function towns(request, env, url, waitUntil) {
   if (limited(request, 120, townTries)) return bugJson({ ok: false, error: "slow down" }, 429);
   if (request.method === "DELETE") {
     const id = url.searchParams.get("town") || ""; if (!/^[0-9a-f]{8}$/.test(id)) return bugJson({ ok: false, error: "bad request", why: "town" }, 400);
-    await env.BUCKET.delete(`towns/${id}.json`); return new Response(null, { status: 204, headers: { "Cache-Control": "no-store" } });
+    const key = `towns/${id}.json`;
+    let prev = null;
+    if (discordHook(env)) {
+      const got = await env.BUCKET.get(key);
+      try { prev = got ? JSON.parse(await got.text()) : null; } catch { prev = null; }
+    }
+    await env.BUCKET.delete(key);
+    if (prev && prev.discordMsg && typeof prev.seen === "number" && Date.now() - prev.seen <= TOWN_LIFE) {
+      const peak = Math.max(prev.peak || 1, prev.players || 1);
+      const p = sendDiscordCard(env, townEmbed(prev, true, peak), prev.discordMsg);
+      if (typeof waitUntil === "function") waitUntil(p); else await p;
+    }
+    return new Response(null, { status: 204, headers: { "Cache-Control": "no-store" } });
   }
   if (request.method === "POST") {
     if (Number(request.headers.get("Content-Length") || 0) > TOWN_BODY) return bugJson({ ok: false, error: "too big", most: TOWN_BODY }, 413);
     const text = await request.text(); if (text.length > TOWN_BODY) return bugJson({ ok: false, error: "too big", most: TOWN_BODY }, 413);
     let o; try { o = JSON.parse(text); } catch { return bugJson({ ok: false, error: "bad request", why: "json" }, 400); }
     const t = townFrom(o); if (typeof t === "string") return bugJson({ ok: false, error: "bad request", why: t }, 400);
-    const now = Date.now(), key = `towns/${t.town}.json`;
+    const now = Date.now(), key = `towns/${t.town}.json`, hasHook = Boolean(discordHook(env));
     let prev = null;
-    if (env.GTAD_DISCORD_WEBHOOK) {
+    if (hasHook) {
       const got = await env.BUCKET.get(key);
       try { prev = got ? JSON.parse(await got.text()) : null; } catch { prev = null; }
     }
+    const wasLive = prev && typeof prev.seen === "number" && now - prev.seen <= TOWN_LIFE;
+    const peak = wasLive ? Math.max(prev.peak || 1, prev.players || 1, t.players) : t.players;
+    let discordMsg = wasLive && typeof prev.discordMsg === "string" ? prev.discordMsg : "";
+    const changed = !wasLive || prev.players !== t.players || JSON.stringify(prev.names || []) !== JSON.stringify(t.names || []) || prev.code !== t.code;
     const cf = request.cf || {}, entry = { ...t, region: String(cf.region || "").slice(0, 80), country: String(cf.country || "").slice(0, 8), seen: now };
-    await env.BUCKET.put(key, JSON.stringify(entry), { httpMetadata: { contentType: "application/json" } });
-    const msg = env.GTAD_DISCORD_WEBHOOK ? discordMessage(t, prev, now) : null;
-    if (msg) {
-      const p = notifyDiscord(env, msg);
-      if (typeof waitUntil === "function") waitUntil(p); else await p;
+    if (hasHook) { entry.peak = peak; if (discordMsg) entry.discordMsg = discordMsg; }
+    if (hasHook && changed) {
+      if (!wasLive || !discordMsg) {
+        const mid = await sendDiscordCard(env, townEmbed(t, false, peak), null);
+        if (mid) entry.discordMsg = mid;
+      } else {
+        const p = sendDiscordCard(env, townEmbed(t, false, peak), discordMsg);
+        if (typeof waitUntil === "function") waitUntil(p); else await p;
+      }
     }
+    await env.BUCKET.put(key, JSON.stringify(entry), { httpMetadata: { contentType: "application/json" } });
     return new Response(null, { status: 204, headers: { "Cache-Control": "no-store" } });
   }
   const now = Date.now(), out = [], stale = []; let cursor;
@@ -209,7 +271,7 @@ async function towns(request, env, url, waitUntil) {
     for (const ob of page.objects) {
       const got = await env.BUCKET.get(ob.key); let e = null; try { e = got ? JSON.parse(await got.text()) : null; } catch { e = null; }
       if (!e || typeof e.seen !== "number" || now - e.seen > TOWN_LIFE) { stale.push(ob.key); continue; }
-      const { seen, ...rest } = e; out.push({ ...rest, age: Math.max(0, Math.round((now - seen) / 1000)) });
+      const { seen, discordMsg, peak, ...rest } = e; out.push({ ...rest, age: Math.max(0, Math.round((now - seen) / 1000)) });
     }
   } while (cursor);
   if (stale.length) await env.BUCKET.delete(stale);
