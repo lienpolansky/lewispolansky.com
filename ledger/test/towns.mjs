@@ -46,36 +46,52 @@ const g = new Request("https://x.test/gtad/towns/bbbbbbbb.json"); assert.equal((
 let last; for (let i = 0; i < 121; i++) last = await call("GET", "", null, { ...T, "CF-Connecting-IP": "10.9.9.9" }); assert.equal(last.status, 429);
 assert.ok(![...store.values()].some(v => v.includes("10.9.9.9")));
 
-// Discord webhook notifications: new town, player join, silent heartbeats, safe mentions, and error resilience
+// Discord webhook embed cards: new town POST, live PATCH on join/names, silent heartbeat, PATCH "Everyone left" on DELETE
 const sent = [];
 const hookEnv = {
   ...env,
   GTAD_DISCORD_WEBHOOK: "https://discord.com/api/webhooks/123456/fake-token",
-  DISCORD_FETCH: async (u, init) => { sent.push({ u, body: JSON.parse(init.body) }); return new Response(null, { status: 204 }); },
+  DISCORD_FETCH: async (u, init) => {
+    sent.push({ u, method: init.method, body: JSON.parse(init.body) });
+    return new Response(JSON.stringify({ id: "msg_999" }), { status: 200, headers: { "Content-Type": "application/json" } });
+  },
 };
-async function callHook(body, customEnv = hookEnv) {
-  const r = new Request("https://x.test/gtad/towns", { method: "POST", headers: { "CF-Connecting-IP": "10.1.0." + (++ip % 200), ...T }, body: JSON.stringify(body) });
+async function callHook(method, query, body, customEnv = hookEnv) {
+  const r = new Request("https://x.test/gtad/towns" + query, { method, headers: { "CF-Connecting-IP": "10.1.0." + (++ip % 200), ...T }, body: body == null ? undefined : JSON.stringify(body) });
   Object.defineProperty(r, "cf", { value: { region: "California", country: "US" } });
   return onRequest({ request: r, env: customEnv, next });
 }
 const t2 = { town: "cccccccc", host: "Lewis", players: 1, max: 12, build: "0.12.5 (226d3ab05)", protocol: 12, code: "ABC123" };
-assert.equal((await callHook(t2)).status, 204);
-assert.equal(sent.length, 1, "notifies when town opens");
-assert.match(sent[0].body.content, /Lewis just opened a town.*1 player online.*ABC123/);
+assert.equal((await callHook("POST", "", t2)).status, 204);
+assert.equal(sent.length, 1, "POSTs embed when town opens");
+assert.equal(sent[0].method, "POST");
+assert.equal(sent[0].body.embeds[0].title, "Lewis opened a town in South Pas");
+assert.equal(sent[0].body.embeds[0].fields[1].value, "Lewis");
+assert.ok(!("username" in sent[0].body) && !("avatar_url" in sent[0].body), "keeps webhook's own name and logo");
 assert.deepEqual(sent[0].body.allowed_mentions, { parse: [] });
-assert.equal((await callHook(t2)).status, 204);
-assert.equal(sent.length, 1, "silent on same-count heartbeat");
-assert.equal((await callHook({ ...t2, players: 2 })).status, 204);
-assert.equal(sent.length, 2, "notifies when someone joins");
-assert.match(sent[1].body.content, /Someone joined Lewis's town! 2 of 12 players online now\./);
-assert.equal((await callHook({ ...t2, players: 1 })).status, 204);
-assert.equal(sent.length, 2, "silent when someone leaves");
-// stale town reopening notifies again
-store.set("towns/cccccccc.json", JSON.stringify({ ...t2, seen: Date.now() - 65000 }));
-assert.equal((await callHook({ ...t2, players: 1 })).status, 204);
-assert.equal(sent.length, 3, "notifies when stale town reopens");
+// Same-count heartbeat stays silent
+assert.equal((await callHook("POST", "", t2)).status, 204);
+assert.equal(sent.length, 1, "silent on unchanged heartbeat");
+// Player joins with names array -> PATCHes same card in place
+assert.equal((await callHook("POST", "", { ...t2, players: 2, names: ["Lewis", "Jayzo"] })).status, 204);
+assert.equal(sent.length, 2, "PATCHes when player joins");
+assert.equal(sent[1].method, "PATCH");
+assert.ok(sent[1].u.endsWith("/messages/msg_999"));
+assert.equal(sent[1].body.embeds[0].fields[0].value, "2 / 12");
+assert.equal(sent[1].body.embeds[0].fields[1].value, "Lewis, Jayzo");
+// GET /gtad/towns never exposes internal discordMsg or peak
+l = (await (await call("GET", "", null, T)).json()).towns;
+const got2 = l.find(x => x.town === "cccccccc");
+assert.ok(got2 && !("discordMsg" in got2) && !("peak" in got2), "internal fields stripped from GET");
+// DELETE -> PATCHes same card to "Everyone left Lewis's town"
+assert.equal((await callHook("DELETE", "?town=cccccccc", null)).status, 204);
+assert.equal(sent.length, 3, "PATCHes card when everyone leaves");
+assert.equal(sent[2].method, "PATCH");
+assert.equal(sent[2].body.embeds[0].title, "Everyone left Lewis's town");
+assert.equal(sent[2].body.embeds[0].fields[0].value, "2 / 12");
+assert.equal(sent[2].body.embeds[0].footer.text, "Everyone left");
 // Discord outage never breaks town heartbeat
 const brokenEnv = { ...hookEnv, DISCORD_FETCH: async () => { throw new Error("discord down"); } };
-assert.equal((await callHook({ ...t2, players: 3 }, brokenEnv)).status, 204, "204 even if Discord fails");
+assert.equal((await callHook("POST", "", { ...t2, players: 3 }, brokenEnv)).status, 204, "204 even if Discord fails");
 
 console.log("TOWNS ok");
