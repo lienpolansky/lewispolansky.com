@@ -90,6 +90,19 @@ assert.equal(sent[2].method, "PATCH");
 assert.equal(sent[2].body.embeds[0].title, "Everyone left Lewis's town");
 assert.equal(sent[2].body.embeds[0].fields[0].value, "2 / 12");
 assert.equal(sent[2].body.embeds[0].footer.text, "Everyone left");
+// Expired town swept by GET -> PATCHes card to "Everyone left" even without DELETE
+const t3 = { town: "dddddddd", host: "Laurian", players: 1, max: 12, build: "0.12.6 (e29dddba8)", protocol: 12, code: "QQMKD9" };
+assert.equal((await callHook("POST", "", t3)).status, 204);
+assert.equal(sent.length, 4, "POSTs embed when Laurian opens town");
+const raw3 = JSON.parse(store.get("towns/dddddddd.json"));
+raw3.seen = Date.now() - 120_000;
+store.set("towns/dddddddd.json", JSON.stringify(raw3));
+const swept = await (await callHook("GET", "", null)).json();
+assert.ok(!swept.towns.find(x => x.town === "dddddddd"), "expired town removed from GET");
+assert.equal(sent.length, 5, "PATCHes card when expired town is swept");
+assert.equal(sent[4].method, "PATCH");
+assert.equal(sent[4].body.embeds[0].title, "Everyone left Laurian's town");
+assert.equal(sent[4].body.embeds[0].footer.text, "Everyone left");
 // Discord outage never breaks town heartbeat
 const brokenEnv = { ...hookEnv, DISCORD_FETCH: async () => { throw new Error("discord down"); } };
 assert.equal((await callHook("POST", "", { ...t2, players: 3 }, brokenEnv)).status, 204, "204 even if Discord fails");
