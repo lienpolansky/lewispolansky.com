@@ -229,7 +229,7 @@ async function towns(request, env, url, waitUntil) {
       try { prev = got ? JSON.parse(await got.text()) : null; } catch { prev = null; }
     }
     await env.BUCKET.delete(key);
-    if (prev && prev.discordMsg && typeof prev.seen === "number" && Date.now() - prev.seen <= TOWN_LIFE) {
+    if (prev && prev.discordMsg) {
       const peak = Math.max(prev.peak || 1, prev.players || 1);
       const p = sendDiscordCard(env, townEmbed(prev, true, peak), prev.discordMsg);
       if (typeof waitUntil === "function") waitUntil(p); else await p;
@@ -248,6 +248,11 @@ async function towns(request, env, url, waitUntil) {
       try { prev = got ? JSON.parse(await got.text()) : null; } catch { prev = null; }
     }
     const wasLive = prev && typeof prev.seen === "number" && now - prev.seen <= TOWN_LIFE;
+    if (hasHook && prev && prev.discordMsg && !wasLive) {
+      const oldPeak = Math.max(prev.peak || 1, prev.players || 1);
+      const p = sendDiscordCard(env, townEmbed(prev, true, oldPeak), prev.discordMsg);
+      if (typeof waitUntil === "function") waitUntil(p); else await p;
+    }
     const peak = wasLive ? Math.max(prev.peak || 1, prev.players || 1, t.players) : t.players;
     let discordMsg = wasLive && typeof prev.discordMsg === "string" ? prev.discordMsg : "";
     const changed = !wasLive || prev.players !== t.players || JSON.stringify(prev.names || []) !== JSON.stringify(t.names || []) || prev.code !== t.code;
@@ -265,16 +270,25 @@ async function towns(request, env, url, waitUntil) {
     await env.BUCKET.put(key, JSON.stringify(entry), { httpMetadata: { contentType: "application/json" } });
     return new Response(null, { status: 204, headers: { "Cache-Control": "no-store" } });
   }
-  const now = Date.now(), out = [], stale = []; let cursor;
+  const now = Date.now(), out = [], stale = [], staleCards = []; let cursor;
+  const hasHook = Boolean(discordHook(env));
   do {
     const page = await env.BUCKET.list({ prefix: "towns/", cursor }); cursor = page.truncated ? page.cursor : undefined;
     for (const ob of page.objects) {
       const got = await env.BUCKET.get(ob.key); let e = null; try { e = got ? JSON.parse(await got.text()) : null; } catch { e = null; }
-      if (!e || typeof e.seen !== "number" || now - e.seen > TOWN_LIFE) { stale.push(ob.key); continue; }
+      if (!e || typeof e.seen !== "number" || now - e.seen > TOWN_LIFE) {
+        stale.push(ob.key);
+        if (hasHook && e && e.discordMsg) staleCards.push(e);
+        continue;
+      }
       const { seen, discordMsg, peak, ...rest } = e; out.push({ ...rest, age: Math.max(0, Math.round((now - seen) / 1000)) });
     }
   } while (cursor);
   if (stale.length) await env.BUCKET.delete(stale);
+  if (staleCards.length) {
+    const p = Promise.all(staleCards.map(e => sendDiscordCard(env, townEmbed(e, true, Math.max(e.peak || 1, e.players || 1)), e.discordMsg)));
+    if (typeof waitUntil === "function") waitUntil(p); else await p;
+  }
   out.sort((a, b) => a.age - b.age || a.town.localeCompare(b.town));
   return bugJson({ towns: out }, 200);
 }
